@@ -268,7 +268,7 @@ class AppState extends ChangeNotifier {
   /// Call when the app returns to the foreground.
   void onResume() {
     if (!_settings.setupComplete || !_settings.hasAccount) return;
-    unawaited(mqtt.retryNow());
+    unawaited(mqtt.probablyStale ? mqtt.reconnectNow() : mqtt.retryNow());
     _startPolling();
   }
 
@@ -688,7 +688,7 @@ class AppState extends ChangeNotifier {
       charging: f.charging,
       trigger: f.trigger,
     );
-    if (!mqtt.publish(_ownTopic, payload)) _queue(_ownTopic, payload);
+    _sendOrQueue(_ownTopic, payload);
 
     // Update our own dot even if we're offline.
     final me = _ensurePerson(_ownTopic);
@@ -716,6 +716,20 @@ class AppState extends ChangeNotifier {
 
   /// How many reports are waiting to be sent.
   int get unsentReports => _outbox.length;
+
+  /// Sends a report, or saves it for later. After deep sleep the old
+  /// connection is almost certainly dead even if it looks open, so save it
+  /// and reconnect rather than send it into a dead socket.
+  void _sendOrQueue(String topic, String payload) {
+    if (mqtt.probablyStale) {
+      _queue(topic, payload);
+      unawaited(mqtt.reconnectNow());
+      return;
+    }
+    if (mqtt.publish(topic, payload)) return;
+    _queue(topic, payload);
+    unawaited(mqtt.retryNow());
+  }
 
   void _queue(String topic, String payload) {
     _outbox.add((topic, payload));

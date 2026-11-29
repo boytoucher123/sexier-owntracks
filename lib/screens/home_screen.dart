@@ -93,6 +93,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && context.read<AppState>().settings.sharingLocation) {
+        BackgroundAccess.askOnce();
+      }
+    });
     _placeToShow = context.read<AppState>().placeToShow
       ..addListener(_showPlace);
     // "Jack arrived at School"
