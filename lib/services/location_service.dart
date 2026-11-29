@@ -42,6 +42,12 @@ class LocationService {
   Timer? _heartbeat;
   Position? _last;
 
+  /// Where and when we last handed a fix to [onFix], for deciding whether a
+  /// new one is worth sending.
+  Position? _lastSent;
+  DateTime? _lastSentAt;
+  TrackingMode _mode = TrackingMode.balanced;
+
   final ValueNotifier<Position?> current = ValueNotifier(null);
 
   /// Called with every fix that should be published.
@@ -86,12 +92,17 @@ class LocationService {
     final a = await access();
     if (a != LocationAccess.always && a != LocationAccess.whileUsing) return;
 
+    _mode = mode;
     _sub = Geolocator.getPositionStream(locationSettings: _settingsFor(mode))
-        .listen((pos) => _emit(pos, 'p'), onError: (Object _) {});
+        .listen(_onStream, onError: (Object _) {});
 
     // Even when nobody moves, send a check-in so friends can see the phone
-    // is alive and the battery level stays fresh.
-    _heartbeat = Timer.periodic(_heartbeatFor(mode), (_) => reportNow('t'));
+    // is alive and the battery level stays fresh. On Android this timer
+    // freezes while the phone sleeps, so the location stream (which the
+    // system wakes us for) does the same check in [_onStream].
+    _heartbeat = Timer.periodic(_heartbeatFor(mode), (_) {
+      if (_checkInDue(DateTime.now())) reportNow('t');
+    });
 
     // Publish where we are right away rather than waiting for movement.
     unawaited(reportNow('u'));
@@ -121,9 +132,51 @@ class LocationService {
     }
   }
 
+  /// The stream delivers a fix every interval even when standing still (so
+  /// the phone wakes up regularly). Send it if we moved far enough, or if a
+  /// check-in is due.
+  void _onStream(Position pos) {
+    final now = DateTime.now();
+    final prev = _lastSent;
+    final moved =
+        prev == null ||
+        Geolocator.distanceBetween(
+              prev.latitude,
+              prev.longitude,
+              pos.latitude,
+              pos.longitude,
+            ) >=
+            minMoveMeters(_mode);
+    if (moved) {
+      _emit(pos, 'p');
+    } else if (_checkInDue(now)) {
+      _emit(pos, 't');
+    } else {
+      _last = pos;
+      current.value = pos;
+    }
+  }
+
+  /// A check-in is due a little before the heartbeat period has passed, so
+  /// a fix arriving slightly early still counts.
+  bool _checkInDue(DateTime now) {
+    final at = _lastSentAt;
+    if (at == null) return true;
+    return now.difference(at) >= _heartbeatFor(_mode) * 0.9;
+  }
+
+  /// How far you have to move before an update is sent straight away.
+  static int minMoveMeters(TrackingMode m) => switch (m) {
+    TrackingMode.batterySaver => 500,
+    TrackingMode.balanced => 100,
+    TrackingMode.precise => 15,
+  };
+
   Future<void> _emit(Position pos, String trigger) async {
     if (!pos.latitude.isFinite || !pos.longitude.isFinite) return;
     _last = pos;
+    _lastSent = pos;
+    _lastSentAt = DateTime.now();
     current.value = pos;
     int? level;
     bool? charging;
@@ -149,28 +202,29 @@ class LocationService {
   };
 
   LocationSettings _settingsFor(TrackingMode m) {
-    final (accuracy, distance, interval) = switch (m) {
+    final distance = minMoveMeters(m);
+    final (accuracy, interval) = switch (m) {
       TrackingMode.batterySaver => (
         LocationAccuracy.low,
-        500,
         const Duration(minutes: 10),
       ),
       TrackingMode.balanced => (
         LocationAccuracy.medium,
-        100,
         const Duration(minutes: 2),
       ),
       TrackingMode.precise => (
         LocationAccuracy.high,
-        15,
         const Duration(seconds: 20),
       ),
     };
 
     if (!kIsWeb && Platform.isAndroid) {
+      // No distance filter: the system then wakes the app every [interval]
+      // even when you haven't moved, which is what keeps check-ins going
+      // while the phone sleeps. [_onStream] filters out the small moves.
       return AndroidSettings(
         accuracy: accuracy,
-        distanceFilter: distance,
+        distanceFilter: 0,
         intervalDuration: interval,
         foregroundNotificationConfig: const ForegroundNotificationConfig(
           notificationTitle: 'Sharing your location',
@@ -186,7 +240,9 @@ class LocationService {
         accuracy: accuracy,
         distanceFilter: distance,
         activityType: ActivityType.other,
-        pauseLocationUpdatesAutomatically: m == TrackingMode.batterySaver,
+        // Pausing means iOS stops waking the app once you sit still, and
+        // nothing gets sent until you open it again.
+        pauseLocationUpdatesAutomatically: false,
         showBackgroundLocationIndicator: false,
         allowBackgroundLocationUpdates: true,
       );

@@ -106,13 +106,45 @@ class AppState extends ChangeNotifier {
   /// Call when the app returns to the foreground.
   void onResume() {
     if (!_settings.setupComplete) return;
-    unawaited(mqtt.retryNow());
+    unawaited(mqtt.probablyStale ? mqtt.reconnectNow() : mqtt.retryNow());
   }
 
   void _onConnected() {
     _publishCard();
+    _flushUnsent();
     if (_settings.sharingLocation) {
       unawaited(location.reportNow('u'));
+    }
+  }
+
+  /// Location updates made while we couldn't reach the server, oldest first.
+  /// Sent as soon as we're back so friends (and history) don't miss them.
+  final List<(String, String)> _unsent = [];
+  static const _maxUnsent = 200;
+
+  void _sendOrKeep(String topic, String payload) {
+    if (mqtt.probablyStale) {
+      // The phone was asleep; the old connection is almost certainly dead
+      // even if it looks open. Keep this and send it on a fresh connection.
+      _keep(topic, payload);
+      unawaited(mqtt.reconnectNow());
+      return;
+    }
+    if (mqtt.publish(topic, payload)) return;
+    _keep(topic, payload);
+    unawaited(mqtt.retryNow());
+  }
+
+  void _keep(String topic, String payload) {
+    _unsent.add((topic, payload));
+    if (_unsent.length > _maxUnsent) _unsent.removeAt(0);
+  }
+
+  void _flushUnsent() {
+    while (_unsent.isNotEmpty) {
+      final (topic, payload) = _unsent.first;
+      if (!mqtt.publish(topic, payload)) return;
+      _unsent.removeAt(0);
     }
   }
 
@@ -182,6 +214,7 @@ class AppState extends ChangeNotifier {
     await mqtt.disconnect();
     await _store.clearAll();
     _people.clear();
+    _unsent.clear();
     _myFace = null;
     _settings = const AppSettings();
     notifyListeners();
@@ -238,7 +271,7 @@ class AppState extends ChangeNotifier {
       charging: f.charging,
       trigger: f.trigger,
     );
-    mqtt.publish(_settings.ownTopic, payload);
+    _sendOrKeep(_settings.ownTopic, payload);
 
     // Update our own dot even if we're offline.
     final me = _ensurePerson(_settings.ownTopic);

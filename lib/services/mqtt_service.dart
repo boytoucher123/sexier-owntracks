@@ -238,6 +238,7 @@ class MqttService {
     client.onConnected = () => status.value = ConnectionStatus.connected;
     client.onAutoReconnect = () => status.value = ConnectionStatus.connecting;
     client.onAutoReconnected = () {
+      _markAwake();
       status.value = ConnectionStatus.connected;
       onConnected?.call();
     };
@@ -267,6 +268,7 @@ class MqttService {
       return;
     }
     _retryAttempt = 0;
+    _markAwake();
 
     _updatesSub = client.updates?.listen((events) {
       for (final ev in events) {
@@ -314,6 +316,38 @@ class MqttService {
       code != MqttConnectReturnCode.identifierRejected &&
       code != MqttConnectReturnCode.unacceptedProtocolVersion;
 
+  /// Wall clock and monotonic clock, sampled together. The monotonic clock
+  /// stops while the phone is in deep sleep and the wall clock doesn't, so
+  /// the gap between them tells us how long we were asleep.
+  DateTime _wallMark = DateTime.now();
+  final Stopwatch _monoMark = Stopwatch()..start();
+
+  /// True when the phone slept long enough for the server to have given up
+  /// on us (no keep-alive pings go out while asleep). The socket may still
+  /// look open, but anything sent on it would be lost.
+  bool get probablyStale {
+    final slept = DateTime.now().difference(_wallMark) - _monoMark.elapsed;
+    final keepAlive = _wanted?.keepAliveSeconds ?? 60;
+    return slept > Duration(seconds: keepAlive);
+  }
+
+  void _markAwake() {
+    _wallMark = DateTime.now();
+    _monoMark
+      ..reset()
+      ..start();
+  }
+
+  /// Drop the current connection and make a new one, e.g. after the phone
+  /// slept and the old socket is probably dead.
+  Future<void> reconnectNow() async {
+    if (_wanted == null) return;
+    if (status.value == ConnectionStatus.connecting) return;
+    _retryTimer?.cancel();
+    _retryAttempt = 0;
+    await _attempt();
+  }
+
   /// Publishes [payload]. Returns false if we're offline.
   bool publish(String topic, String payload, {bool retain = true}) {
     final c = _client;
@@ -321,6 +355,7 @@ class MqttService {
         c.connectionStatus?.state != MqttConnectionState.connected) {
       return false;
     }
+    _markAwake();
     final b = MqttClientPayloadBuilder()..addUTF8String(payload);
     c.publishMessage(topic, MqttQos.atLeastOnce, b.payload!, retain: retain);
     return true;

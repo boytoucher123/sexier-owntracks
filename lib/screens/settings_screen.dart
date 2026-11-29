@@ -5,6 +5,7 @@ import 'package:provider/provider.dart';
 
 import '../models/settings.dart';
 import '../services/mqtt_service.dart';
+import '../services/platform_services.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/avatar.dart';
@@ -121,14 +122,12 @@ class SettingsScreen extends StatelessWidget {
               Padding(
                 padding: const EdgeInsets.fromLTRB(20, 4, 20, 14),
                 child: Text(switch (s.trackingMode) {
-                  TrackingMode.batterySaver =>
-                    'Updates when you move about 500 m. Easiest on battery.',
-                  TrackingMode.balanced =>
-                    'Updates every ~100 m of movement. Recommended.',
-                  TrackingMode.precise =>
-                    'Frequent, exact updates. Uses noticeably more battery.',
+                  TrackingMode.batterySaver => 'Updates when you move about 500 m, and checks in every 30 min when still. Easiest on battery.',
+                  TrackingMode.balanced => 'Updates every ~100 m of movement, and checks in every 15 min when still. Recommended.',
+                  TrackingMode.precise => 'Frequent, exact updates, and a check-in every 5 min. Uses noticeably more battery.',
                 }, style: TextStyle(color: cs.onSurfaceVariant)),
               ),
+              if (s.sharingLocation) const _BackgroundTile(),
             ],
           ),
 
@@ -709,6 +708,65 @@ class _HistorySettingsPageState extends State<_HistorySettingsPage> {
           ),
         ],
       ),
+    );
+  }
+}
+
+/// Shown on Android while battery optimisation is still holding the app
+/// back, which stops updates while the phone sits still.
+class _BackgroundTile extends StatefulWidget {
+  const _BackgroundTile();
+
+  @override
+  State<_BackgroundTile> createState() => _BackgroundTileState();
+}
+
+class _BackgroundTileState extends State<_BackgroundTile>
+    with WidgetsBindingObserver {
+  bool _ok = true;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+    _check();
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) _check();
+  }
+
+  Future<void> _check() async {
+    final ok = await BackgroundAccess.unrestricted();
+    if (mounted && ok != _ok) setState(() => _ok = ok);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    if (_ok) return const SizedBox.shrink();
+    return Column(
+      children: [
+        const Divider(height: 1, indent: 16, endIndent: 16),
+        ListTile(
+          leading: const Icon(
+            Icons.battery_alert_rounded,
+            color: FlockColors.danger,
+          ),
+          title: const Text('Keep updating while asleep'),
+          subtitle: const Text(
+            'Battery optimisation can stop updates for hours when your '
+            'phone sits still. Tap to let Flock run in the background.',
+          ),
+          onTap: BackgroundAccess.request,
+        ),
+      ],
     );
   }
 }

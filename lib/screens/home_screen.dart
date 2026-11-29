@@ -74,6 +74,11 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && context.read<AppState>().settings.sharingLocation) {
+        BackgroundAccess.askOnce();
+      }
+    });
     _sheet.addListener(() {
       if (!_sheet.isAttached) return;
       final s = _sheet.size;
