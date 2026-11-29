@@ -6,9 +6,11 @@
 import 'dart:async';
 import 'dart:io';
 
+import 'package:flock/config/server_config.dart';
 import 'package:flock/models/settings.dart';
 import 'package:flock/services/mqtt_service.dart';
 import 'package:flock/services/owntracks_protocol.dart';
+import 'package:flock/services/recorder_service.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {
@@ -229,15 +231,21 @@ void main() {
   // Against the real server, verifying its certificate with the bundled CA
   // (no "allow self-signed"). Run on the server itself, where `localhost` is
   // in the certificate:
-  //   FLOCK_REAL_PASSWORD=... flutter test test/mqtt_integration_test.dart
+  //   FLOCK_REAL_USER=... FLOCK_REAL_PASSWORD=... \
+  //     flutter test test/mqtt_integration_test.dart
+  // (make a throwaway account with `flock-admin add-user "Flock Test"`).
   group('real server with bundled CA', () {
+    final user = Platform.environment['FLOCK_REAL_USER'];
     final pass = Platform.environment['FLOCK_REAL_PASSWORD'];
-    final realSkip = pass == null ? 'set FLOCK_REAL_PASSWORD to run' : null;
+    final realSkip = pass == null || user == null
+        ? 'set FLOCK_REAL_USER and FLOCK_REAL_PASSWORD to run'
+        : null;
     final host = Platform.environment['FLOCK_REAL_HOST'] ?? 'localhost';
     AppSettings real() => AppSettings(
       host: host,
+      username: user ?? '',
+      recorderUrl: 'https://$host:8443',
       password: pass ?? '',
-      deviceName: 'FlockTest',
       trackerId: 'FT',
       setupComplete: true,
     );
@@ -272,6 +280,34 @@ void main() {
       );
       expect(r.success, isFalse);
       expect(r.message, contains('different address'));
+    }, skip: realSkip);
+
+    test('history: fetches with the shared login over verified TLS', () async {
+      final fixes = await RecorderService().history(
+        real(),
+        user: real().username,
+        device: kDeviceName,
+        from: DateTime.now().subtract(const Duration(days: 1)),
+      );
+      expect(fixes, isA<List<Object>>());
+    }, skip: realSkip);
+
+    test('history: a wrong password is rejected in plain English', () async {
+      await expectLater(
+        RecorderService().history(
+          real().copyWith(password: 'wrong'),
+          user: real().username,
+          device: kDeviceName,
+          from: DateTime.now().subtract(const Duration(hours: 1)),
+        ),
+        throwsA(
+          isA<RecorderException>().having(
+            (e) => e.message,
+            'message',
+            contains('rejected the login'),
+          ),
+        ),
+      );
     }, skip: realSkip);
   });
 }

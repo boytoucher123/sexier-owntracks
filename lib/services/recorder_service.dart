@@ -1,10 +1,14 @@
 import 'dart:convert';
+import 'dart:io';
 
 import 'package:http/http.dart' as http;
+import 'package:http/io_client.dart';
 
+import '../config/server_config.dart';
 import '../models/person.dart';
 import '../models/settings.dart';
 import 'owntracks_protocol.dart';
+import '../strings.dart';
 
 class RecorderException implements Exception {
   RecorderException(this.message);
@@ -16,9 +20,18 @@ class RecorderException implements Exception {
 /// Fetches location history from the OwnTracks Recorder HTTP API.
 /// https://github.com/owntracks/recorder#http-api
 class RecorderService {
-  RecorderService({http.Client? client}) : _http = client ?? http.Client();
+  RecorderService({http.Client? client}) : _injected = client;
 
-  final http.Client _http;
+  final http.Client? _injected;
+  final Map<String, http.Client> _clients = {};
+
+  /// Trusts the server's CA (same as MQTT), with full checks on.
+  http.Client _clientFor(AppSettings s) =>
+      _injected ??
+      _clients.putIfAbsent(
+        s.caPem,
+        () => IOClient(HttpClient(context: serverSecurityContext(s.caPem))),
+      );
 
   Future<List<LocationFix>> history(
     AppSettings s, {
@@ -28,7 +41,7 @@ class RecorderService {
     DateTime? to,
   }) async {
     if (!s.hasRecorder) {
-      throw RecorderException('Location history isn\'t set up yet.');
+      throw RecorderException(Txt.locationHistoryIsnTSet);
     }
     final uri = buildLocationsUri(
       s.recorderUrl,
@@ -49,26 +62,23 @@ class RecorderService {
 
     final http.Response res;
     try {
-      res = await _http
+      res = await _clientFor(s)
           .get(uri, headers: headers)
           .timeout(const Duration(seconds: 20));
     } on Object {
-      throw RecorderException(
-        'Couldn\'t reach the history server. Check your connection.',
-      );
+      throw RecorderException(Txt.couldnTReachTheHistory);
     }
-    if (res.statusCode == 401 || res.statusCode == 403) {
-      throw RecorderException('The history server rejected the login.');
+    if (res.statusCode == 401) {
+      throw RecorderException(Txt.theHistoryServerRejectedThe);
+    }
+    if (res.statusCode == 403) {
+      throw RecorderException(Txt.youCanOnlySeeHistory);
     }
     if (res.statusCode == 404) {
-      throw RecorderException(
-        'The history server address looks wrong (got "not found").',
-      );
+      throw RecorderException(Txt.theHistoryServerAddressLooks);
     }
     if (res.statusCode != 200) {
-      throw RecorderException(
-        'The history server had a problem (error ${res.statusCode}).',
-      );
+      throw RecorderException(Txt.theHistoryServerHadA(res.statusCode));
     }
     return parseLocationsResponse(res.body);
   }
@@ -106,7 +116,7 @@ class RecorderService {
     try {
       decoded = jsonDecode(body);
     } on FormatException {
-      throw RecorderException('The history server sent something unexpected.');
+      throw RecorderException(Txt.theHistoryServerSentSomething);
     }
     final List<dynamic> items;
     if (decoded is List) {

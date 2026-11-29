@@ -1,6 +1,7 @@
 import 'dart:convert';
 
 import '../config/server_config.dart';
+import '../strings.dart';
 
 /// How hard the phone works to track your position.
 enum TrackingMode {
@@ -12,6 +13,20 @@ enum TrackingMode {
 
   /// Frequent, high-accuracy updates. Uses noticeably more battery.
   precise,
+}
+
+extension TrackingModeText on TrackingMode {
+  String get label => switch (this) {
+    TrackingMode.batterySaver => Txt.saver,
+    TrackingMode.balanced => Txt.balanced,
+    TrackingMode.precise => Txt.precise,
+  };
+
+  String get description => switch (this) {
+    TrackingMode.batterySaver => Txt.updatesWhenYouMoveAbout,
+    TrackingMode.balanced => Txt.updatesEvery100MOf,
+    TrackingMode.precise => Txt.frequentExactUpdatesUsesNoticeably,
+  };
 }
 
 /// Which map tiles to draw.
@@ -43,13 +58,13 @@ enum MapStyle {
 /// here; they live in secure storage and are attached at load time.
 class AppSettings {
   const AppSettings({
-    this.host = kDefaultHost,
-    this.port = kDefaultPort,
+    this.host = '',
+    this.port = 8883,
     this.useTls = true,
     this.useWebSocket = false,
-    this.username = kDefaultUsername,
+    this.username = '',
     this.password = '',
-    this.deviceName = '',
+    this.deviceName = kDeviceName,
     this.trackerId = '',
     this.displayName = '',
     this.baseTopic = 'owntracks',
@@ -57,12 +72,17 @@ class AppSettings {
     this.recorderUsername = '',
     this.recorderPassword = '',
     this.trackingMode = TrackingMode.balanced,
+    this.myTracking,
     this.mapProvider = MapProvider.google,
     this.mapStyle = MapStyle.satellite,
     this.sharingLocation = true,
     this.setupComplete = false,
     this.keepAliveSeconds = 60,
     this.allowUntrustedCertificates = false,
+    this.caPem = '',
+    this.activeGroupId = 0,
+    this.accountServer = '',
+    this.accountCa = '',
   });
 
   // --- Connection -----------------------------------------------------------
@@ -93,8 +113,26 @@ class AppSettings {
   final int keepAliveSeconds;
   final bool allowUntrustedCertificates;
 
+  /// The CA the server's certificate must chain to, on top of the phone's
+  /// normal ones. Comes from the active group; empty = the phone's own only.
+  /// Not saved: the group's settings fill it in at runtime.
+  final String caPem;
+
+  /// The group whose settings (server, tracking) this phone uses. 0 = the
+  /// first group you're in.
+  final int activeGroupId;
+
+  /// Where your account lives (`host:port` of its Flock API), and the CA its
+  /// certificate is checked against ('' = a public certificate). Both come
+  /// from the invite you joined with; the app has no server of its own.
+  final String accountServer;
+  final String accountCa;
+
   // --- Preferences ----------------------------------------------------------
   final TrackingMode trackingMode;
+
+  /// Your own tracking level. Null = use the group's default.
+  final TrackingMode? myTracking;
   final MapProvider mapProvider;
   final MapStyle mapStyle;
   final bool sharingLocation;
@@ -102,6 +140,10 @@ class AppSettings {
 
   /// `owntracks/<login>/<device>`: where this phone publishes its location.
   String get ownTopic => '$baseTopic/$username/$deviceName';
+
+  /// A personal account made by the app (not the old shared login).
+  bool get hasAccount =>
+      username.isNotEmpty && password.isNotEmpty && accountServer.isNotEmpty;
 
   bool get hasRecorder => recorderUrl.trim().isNotEmpty;
 
@@ -123,12 +165,18 @@ class AppSettings {
     String? recorderUsername,
     String? recorderPassword,
     TrackingMode? trackingMode,
+    TrackingMode? myTracking,
+    bool groupDefaultTracking = false,
     MapProvider? mapProvider,
     MapStyle? mapStyle,
     bool? sharingLocation,
     bool? setupComplete,
     int? keepAliveSeconds,
     bool? allowUntrustedCertificates,
+    String? caPem,
+    int? activeGroupId,
+    String? accountServer,
+    String? accountCa,
   }) {
     return AppSettings(
       host: host ?? this.host,
@@ -145,6 +193,7 @@ class AppSettings {
       recorderUsername: recorderUsername ?? this.recorderUsername,
       recorderPassword: recorderPassword ?? this.recorderPassword,
       trackingMode: trackingMode ?? this.trackingMode,
+      myTracking: groupDefaultTracking ? null : (myTracking ?? this.myTracking),
       mapProvider: mapProvider ?? this.mapProvider,
       mapStyle: mapStyle ?? this.mapStyle,
       sharingLocation: sharingLocation ?? this.sharingLocation,
@@ -152,6 +201,10 @@ class AppSettings {
       keepAliveSeconds: keepAliveSeconds ?? this.keepAliveSeconds,
       allowUntrustedCertificates:
           allowUntrustedCertificates ?? this.allowUntrustedCertificates,
+      caPem: caPem ?? this.caPem,
+      activeGroupId: activeGroupId ?? this.activeGroupId,
+      accountServer: accountServer ?? this.accountServer,
+      accountCa: accountCa ?? this.accountCa,
     );
   }
 
@@ -169,12 +222,16 @@ class AppSettings {
     'recorderUrl': recorderUrl,
     'recorderUsername': recorderUsername,
     'trackingMode': trackingMode.name,
+    'myTracking': myTracking?.name,
     'mapProvider': mapProvider.name,
     'mapStyle': mapStyle.name,
     'sharingLocation': sharingLocation,
     'setupComplete': setupComplete,
     'keepAliveSeconds': keepAliveSeconds,
     'allowUntrustedCertificates': allowUntrustedCertificates,
+    'activeGroupId': activeGroupId,
+    'accountServer': accountServer,
+    'accountCa': accountCa,
   };
 
   factory AppSettings.fromJson(
@@ -184,13 +241,13 @@ class AppSettings {
   }) {
     T pick<T>(String k, T fallback) => j[k] is T ? j[k] as T : fallback;
     return AppSettings(
-      host: pick('host', kDefaultHost),
-      port: pick('port', kDefaultPort),
+      host: pick('host', ''),
+      port: pick('port', 8883),
       useTls: pick('useTls', true),
       useWebSocket: pick('useWebSocket', false),
-      username: pick('username', kDefaultUsername),
+      username: pick('username', ''),
       password: password,
-      deviceName: pick('deviceName', ''),
+      deviceName: pick('deviceName', kDeviceName),
       trackerId: pick('trackerId', ''),
       displayName: pick('displayName', ''),
       baseTopic: pick('baseTopic', 'owntracks'),
@@ -201,6 +258,9 @@ class AppSettings {
         (m) => m.name == j['trackingMode'],
         orElse: () => TrackingMode.balanced,
       ),
+      myTracking: TrackingMode.values
+          .where((m) => m.name == j['myTracking'])
+          .firstOrNull,
       mapProvider: MapProvider.values.firstWhere(
         (m) => m.name == j['mapProvider'],
         orElse: () => MapProvider.google,
@@ -213,23 +273,13 @@ class AppSettings {
       setupComplete: pick('setupComplete', false),
       keepAliveSeconds: pick('keepAliveSeconds', 60),
       allowUntrustedCertificates: pick('allowUntrustedCertificates', false),
+      activeGroupId: pick('activeGroupId', 0),
+      accountServer: pick('accountServer', ''),
+      accountCa: pick('accountCa', ''),
     );
   }
 
   String encode() => jsonEncode(toJson());
-}
-
-/// Turns "Fred Durk" into a topic-safe device name: `Fred`.
-/// Uses the first word so topics read naturally (owntracks/crew/Fred).
-String deviceNameFromDisplayName(String displayName) {
-  final first = displayName.trim().split(RegExp(r'\s+')).first;
-  return sanitizeTopicSegment(first);
-}
-
-/// MQTT topic levels can't contain `/`, `+` or `#`; we also drop anything
-/// that isn't a letter, digit, `-` or `_` to keep things predictable.
-String sanitizeTopicSegment(String input) {
-  return input.replaceAll(RegExp(r'[^A-Za-z0-9_\-]'), '');
 }
 
 /// "Fred Durk" -> "FD", "Fred" -> "FR", "" -> "".

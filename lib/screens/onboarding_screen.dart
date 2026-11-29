@@ -7,14 +7,14 @@ import 'package:provider/provider.dart';
 
 import '../models/settings.dart';
 import '../services/location_service.dart';
-import '../services/mqtt_service.dart';
 import '../state/app_state.dart';
 import '../theme.dart';
 import '../widgets/avatar.dart';
-import '../widgets/connection_form.dart';
+import 'groups_screen.dart';
 import 'photo_crop_screen.dart';
+import '../strings.dart';
 
-/// Welcome → Server → You → History → Location → done.
+/// Welcome → You → Join (an invite makes your account) → Location → done.
 class OnboardingScreen extends StatefulWidget {
   const OnboardingScreen({super.key});
 
@@ -27,10 +27,9 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
   int _page = 0;
   late AppSettings _draft;
   Uint8List? _photo;
-  bool _connectionOk = false;
   bool _finishing = false;
 
-  static const _count = 5;
+  static const _count = 4;
 
   @override
   void initState() {
@@ -64,10 +63,31 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
     );
   }
 
+  /// Saves your name and initials. Your account is made when you join a
+  /// group with an invite (that's how the app learns about the server).
+  Future<String?> _saveYou() async {
+    final app = context.read<AppState>();
+    await app.updateSettings(
+      app.settings.copyWith(
+        displayName: _draft.displayName,
+        trackerId: _draft.trackerId,
+      ),
+    );
+    setState(() => _draft = app.settings);
+    return null;
+  }
+
   Future<void> _finish() async {
     setState(() => _finishing = true);
     final app = context.read<AppState>();
-    await app.updateSettings(_draft);
+    // Only what this screen owns: joining saved the server and login since
+    // the draft was taken, and those must not be overwritten.
+    await app.updateSettings(
+      app.settings.copyWith(
+        displayName: _draft.displayName,
+        trackerId: _draft.trackerId,
+      ),
+    );
     await app.setMyPhoto(_photo);
     await app.completeSetup();
   }
@@ -107,26 +127,15 @@ class _OnboardingScreenState extends State<OnboardingScreen> {
                 onPageChanged: (i) => setState(() => _page = i),
                 children: [
                   _WelcomePage(onNext: _next),
-                  _ServerPage(
-                    draft: _draft,
-                    ok: _connectionOk,
-                    onChanged: (s) => setState(() => _draft = s),
-                    onResult: (r) =>
-                        setState(() => _connectionOk = r?.success ?? false),
-                    onNext: _next,
-                  ),
                   _YouPage(
                     draft: _draft,
                     photo: _photo,
                     onChanged: (s) => setState(() => _draft = s),
                     onPhoto: (b) => setState(() => _photo = b),
+                    onSave: _saveYou,
                     onNext: _next,
                   ),
-                  _HistoryPage(
-                    draft: _draft,
-                    onChanged: (s) => setState(() => _draft = s),
-                    onNext: _next,
-                  ),
+                  _GroupPage(onNext: _next),
                   _LocationPage(onFinish: _finish, finishing: _finishing),
                 ],
               ),
@@ -223,19 +232,18 @@ class _WelcomePage extends StatelessWidget {
           const _HeroCluster(),
           const SizedBox(height: 40),
           Text(
-            'Stay close to\nyour people',
+            Txt.stayCloseToYourPeople,
             textAlign: TextAlign.center,
             style: t.headlineLarge,
           ),
           const SizedBox(height: 12),
           Text(
-            'See where your friends are, check they got home safe, and look back '
-            'at their day. On your own server, so it stays private.',
+            Txt.seeWhereYourFriendsAre,
             textAlign: TextAlign.center,
             style: t.bodyLarge?.copyWith(color: cs.onSurfaceVariant),
           ),
           const Spacer(),
-          FilledButton(onPressed: onNext, child: const Text('Get started')),
+          FilledButton(onPressed: onNext, child: const Text(Txt.getStarted)),
         ],
       ),
     );
@@ -296,52 +304,6 @@ class _HeroCluster extends StatelessWidget {
   }
 }
 
-// ------------------------------------------------------------------ server --
-
-class _ServerPage extends StatelessWidget {
-  const _ServerPage({
-    required this.draft,
-    required this.ok,
-    required this.onChanged,
-    required this.onResult,
-    required this.onNext,
-  });
-
-  final AppSettings draft;
-  final bool ok;
-  final ValueChanged<AppSettings> onChanged;
-  final ValueChanged<ConnectionTestResult?> onResult;
-  final VoidCallback onNext;
-
-  @override
-  Widget build(BuildContext context) {
-    final app = context.read<AppState>();
-    return _PageScaffold(
-      icon: Icons.cloud_rounded,
-      title: 'Connect to your server',
-      subtitle: 'Whoever set up the server for your group can give you these details.',
-      primary: FilledButton(
-        onPressed: ok ? onNext : null,
-        child: const Text('Continue'),
-      ),
-      secondary: ok || !draft.hasConnectionDetails
-          ? null
-          : TextButton(
-              onPressed: onNext,
-              child: const Text('Skip test and continue'),
-            ),
-      children: [
-        ConnectionForm(
-          initial: draft,
-          onTest: app.testConnection,
-          onChanged: onChanged,
-          onTestResult: onResult,
-        ),
-      ],
-    );
-  }
-}
-
 // --------------------------------------------------------------------- you --
 
 class _YouPage extends StatefulWidget {
@@ -350,6 +312,7 @@ class _YouPage extends StatefulWidget {
     required this.photo,
     required this.onChanged,
     required this.onPhoto,
+    required this.onSave,
     required this.onNext,
   });
 
@@ -357,6 +320,9 @@ class _YouPage extends StatefulWidget {
   final Uint8List? photo;
   final ValueChanged<AppSettings> onChanged;
   final ValueChanged<Uint8List?> onPhoto;
+
+  /// Creates the account (or saves a changed name). Returns an error message.
+  final Future<String?> Function() onSave;
   final VoidCallback onNext;
 
   @override
@@ -366,21 +332,17 @@ class _YouPage extends StatefulWidget {
 class _YouPageState extends State<_YouPage> {
   late final _name = TextEditingController(text: widget.draft.displayName);
   late final _tid = TextEditingController(text: widget.draft.trackerId);
-  late final _device = TextEditingController(text: widget.draft.deviceName);
   late bool _tidTouched =
       widget.draft.trackerId.isNotEmpty &&
       widget.draft.trackerId !=
           trackerIdFromDisplayName(widget.draft.displayName);
-  late bool _deviceTouched =
-      widget.draft.deviceName.isNotEmpty &&
-      widget.draft.deviceName !=
-          deviceNameFromDisplayName(widget.draft.displayName);
+  bool _saving = false;
+  String? _error;
 
   @override
   void dispose() {
     _name.dispose();
     _tid.dispose();
-    _device.dispose();
     super.dispose();
   }
 
@@ -389,16 +351,29 @@ class _YouPageState extends State<_YouPage> {
       widget.draft.copyWith(
         displayName: _name.text.trim(),
         trackerId: _tid.text.trim().toUpperCase(),
-        deviceName: sanitizeTopicSegment(_device.text.trim()),
       ),
     );
   }
 
   void _onName(String v) {
     if (!_tidTouched) _tid.text = trackerIdFromDisplayName(v);
-    if (!_deviceTouched) _device.text = deviceNameFromDisplayName(v);
     _emit();
-    setState(() {});
+    setState(() => _error = null);
+  }
+
+  Future<void> _save() async {
+    FocusScope.of(context).unfocus();
+    setState(() {
+      _saving = true;
+      _error = null;
+    });
+    final err = await widget.onSave();
+    if (!mounted) return;
+    setState(() {
+      _saving = false;
+      _error = err;
+    });
+    if (err == null) widget.onNext();
   }
 
   Future<void> _pick(ImageSource src) async {
@@ -418,22 +393,25 @@ class _YouPageState extends State<_YouPage> {
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final t = Theme.of(context).textTheme;
     final ready =
-        _name.text.trim().isNotEmpty &&
-        sanitizeTopicSegment(_device.text).isNotEmpty &&
-        _tid.text.trim().isNotEmpty;
+        _name.text.trim().isNotEmpty && _tid.text.trim().isNotEmpty && !_saving;
     final initials = _tid.text.trim().isEmpty
         ? '?'
         : _tid.text.trim().toUpperCase();
 
     return _PageScaffold(
       icon: Icons.face_rounded,
-      title: 'Who are you?',
-      subtitle: 'This is how you\'ll appear to everyone else.',
+      title: Txt.whoAreYou,
+      subtitle: Txt.thisIsHowYouLl,
       primary: FilledButton(
-        onPressed: ready ? widget.onNext : null,
-        child: const Text('Continue'),
+        onPressed: ready ? _save : null,
+        child: _saving
+            ? const SizedBox(
+                width: 20,
+                height: 20,
+                child: CircularProgressIndicator(strokeWidth: 2.5),
+              )
+            : const Text(Txt.continueButton),
       ),
       children: [
         Center(
@@ -442,8 +420,7 @@ class _YouPageState extends State<_YouPage> {
             child: Stack(
               children: [
                 Avatar(
-                  colorKey:
-                      '${widget.draft.baseTopic}/${widget.draft.username}/${_device.text}',
+                  colorKey: widget.draft.ownTopic,
                   initials: initials,
                   face: widget.photo,
                   size: 112,
@@ -473,7 +450,7 @@ class _YouPageState extends State<_YouPage> {
         Center(
           child: TextButton(
             onPressed: () => _photoSheet(context),
-            child: Text(widget.photo == null ? 'Add a photo' : 'Change photo'),
+            child: Text(widget.photo == null ? Txt.addAPhoto : Txt.changePhoto),
           ),
         ),
         const SizedBox(height: 12),
@@ -481,58 +458,38 @@ class _YouPageState extends State<_YouPage> {
           controller: _name,
           textCapitalization: TextCapitalization.words,
           decoration: const InputDecoration(
-            labelText: 'Your name',
-            hintText: 'e.g. Fred Durk',
+            labelText: Txt.yourName,
+            hintText: Txt.eGFredDurk,
             prefixIcon: Icon(Icons.badge_rounded),
           ),
           onChanged: _onName,
         ),
         const SizedBox(height: 16),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                controller: _tid,
-                maxLength: 2,
-                textCapitalization: TextCapitalization.characters,
-                decoration: const InputDecoration(
-                  labelText: 'Initials',
-                  helperText: 'On the map',
-                  counterText: '',
-                ),
-                onChanged: (_) {
-                  _tidTouched = true;
-                  _emit();
-                  setState(() {});
-                },
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              flex: 2,
-              child: TextField(
-                controller: _device,
-                autocorrect: false,
-                decoration: const InputDecoration(
-                  labelText: 'Device name',
-                  helperText: 'Letters & numbers only',
-                ),
-                onChanged: (_) {
-                  _deviceTouched = true;
-                  _emit();
-                  setState(() {});
-                },
-              ),
-            ),
-          ],
+        TextField(
+          controller: _tid,
+          maxLength: 2,
+          textCapitalization: TextCapitalization.characters,
+          decoration: const InputDecoration(
+            labelText: Txt.initials,
+            helperText: Txt.shownOnTheMapWhen,
+            counterText: '',
+          ),
+          onChanged: (_) {
+            _tidTouched = true;
+            _emit();
+            setState(() {});
+          },
         ),
-        const SizedBox(height: 12),
-        Text(
-          'Your phone will appear as ${widget.draft.baseTopic}/${widget.draft.username}/'
-          '${sanitizeTopicSegment(_device.text).isEmpty ? '…' : sanitizeTopicSegment(_device.text)}. '
-          'Use a different name from everyone else in the group.',
-          style: t.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-        ),
+        if (_error != null) ...[
+          const SizedBox(height: 12),
+          Row(
+            children: [
+              const Icon(Icons.error_rounded, color: FlockColors.danger),
+              const SizedBox(width: 10),
+              Expanded(child: Text(_error!)),
+            ],
+          ),
+        ],
       ],
     );
   }
@@ -546,7 +503,7 @@ class _YouPageState extends State<_YouPage> {
           children: [
             ListTile(
               leading: const Icon(Icons.photo_camera_rounded),
-              title: const Text('Take a photo'),
+              title: const Text(Txt.takeAPhoto),
               onTap: () {
                 Navigator.pop(ctx);
                 _pick(ImageSource.camera);
@@ -554,7 +511,7 @@ class _YouPageState extends State<_YouPage> {
             ),
             ListTile(
               leading: const Icon(Icons.photo_library_rounded),
-              title: const Text('Choose from library'),
+              title: const Text(Txt.chooseFromLibrary),
               onTap: () {
                 Navigator.pop(ctx);
                 _pick(ImageSource.gallery);
@@ -563,7 +520,7 @@ class _YouPageState extends State<_YouPage> {
             if (widget.photo != null)
               ListTile(
                 leading: const Icon(Icons.delete_outline_rounded),
-                title: const Text('Remove photo'),
+                title: const Text(Txt.removePhoto),
                 onTap: () {
                   Navigator.pop(ctx);
                   widget.onPhoto(null);
@@ -577,116 +534,40 @@ class _YouPageState extends State<_YouPage> {
   }
 }
 
-// ----------------------------------------------------------------- history --
+// ------------------------------------------------------------------- group --
 
-class _HistoryPage extends StatefulWidget {
-  const _HistoryPage({
-    required this.draft,
-    required this.onChanged,
-    required this.onNext,
-  });
-
-  final AppSettings draft;
-  final ValueChanged<AppSettings> onChanged;
+class _GroupPage extends StatelessWidget {
+  const _GroupPage({required this.onNext});
   final VoidCallback onNext;
 
   @override
-  State<_HistoryPage> createState() => _HistoryPageState();
-}
-
-class _HistoryPageState extends State<_HistoryPage> {
-  late final _url = TextEditingController(text: widget.draft.recorderUrl);
-  bool _testing = false;
-  String? _error;
-  bool _ok = false;
-
-  @override
-  void dispose() {
-    _url.dispose();
-    super.dispose();
-  }
-
-  Future<void> _test() async {
-    setState(() {
-      _testing = true;
-      _error = null;
-      _ok = false;
-    });
-    final err = await context.read<AppState>().testRecorder(
-      widget.draft.copyWith(recorderUrl: _url.text.trim()),
-    );
-    if (!mounted) return;
-    setState(() {
-      _testing = false;
-      _error = err;
-      _ok = err == null;
-    });
-  }
-
-  @override
   Widget build(BuildContext context) {
-    final hasUrl = _url.text.trim().isNotEmpty;
+    final a = context.watch<AppState>().account;
+    final t = Theme.of(context).textTheme;
+    final cs = Theme.of(context).colorScheme;
+    final inSomething =
+        a != null && (a.groups.isNotEmpty || a.pending.isNotEmpty);
     return _PageScaffold(
-      icon: Icons.timeline_rounded,
-      title: 'See where people have been',
-      subtitle:
-          'If your server runs the OwnTracks Recorder, add its web address to '
-          'see each person\'s last few days. You can do this later.',
+      icon: Icons.groups_rounded,
+      title: Txt.joinYourGroup,
+      subtitle: Txt.pasteTheInviteYourGroup,
       primary: FilledButton(
-        onPressed: widget.onNext,
-        child: Text(hasUrl ? 'Continue' : 'Skip for now'),
+        onPressed: inSomething ? onNext : null,
+        child: const Text(Txt.continueButton),
       ),
       children: [
-        TextField(
-          controller: _url,
-          keyboardType: TextInputType.url,
-          autocorrect: false,
-          decoration: const InputDecoration(
-            labelText: 'Recorder address',
-            hintText: 'e.g. https://tracking.example.com/owntracks',
-            prefixIcon: Icon(Icons.link_rounded),
+        if (a != null) ...[
+          for (final g in a.groups) GroupCard(group: g),
+          for (final p in a.pending) PendingCard(pending: p),
+        ],
+        if (!inSomething) ...[
+          const JoinGroupForm(),
+          const SizedBox(height: 16),
+          Text(
+            Txt.noInviteAskThePerson,
+            style: t.bodySmall?.copyWith(color: cs.onSurfaceVariant),
           ),
-          onChanged: (v) {
-            widget.onChanged(widget.draft.copyWith(recorderUrl: v.trim()));
-            setState(() {
-              _ok = false;
-              _error = null;
-            });
-          },
-        ),
-        const SizedBox(height: 8),
-        Text(
-          'Uses the same username and password as your server. You can set a '
-          'separate one in Settings.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
-        const SizedBox(height: 16),
-        if (hasUrl)
-          OutlinedButton.icon(
-            onPressed: _testing ? null : _test,
-            icon: _testing
-                ? const SizedBox(
-                    width: 18,
-                    height: 18,
-                    child: CircularProgressIndicator(strokeWidth: 2.5),
-                  )
-                : const Icon(Icons.wifi_tethering_rounded),
-            label: Text(_testing ? 'Checking…' : 'Check address'),
-          ),
-        if (_ok || _error != null)
-          Padding(
-            padding: const EdgeInsets.only(top: 12),
-            child: Row(
-              children: [
-                Icon(
-                  _ok ? Icons.check_circle_rounded : Icons.error_rounded,
-                  color: _ok ? FlockColors.online : FlockColors.danger,
-                ),
-                const SizedBox(width: 10),
-                Expanded(child: Text(_ok ? 'History server found.' : _error!)),
-              ],
-            ),
-          ),
+        ],
       ],
     );
   }
@@ -753,38 +634,35 @@ class _LocationPageState extends State<_LocationPage>
       String? action,
       VoidCallback? onAction,
     ) = switch (a) {
-      null => ('Share your location', '', null, null),
+      null => (Txt.shareYourLocation, '', null, null),
       LocationAccess.notAsked => (
-        'Share your location',
-        'Your friends see you on the map only when you allow location access.',
-        'Allow location',
+        Txt.shareYourLocation,
+        Txt.yourFriendsSeeYouOn,
+        Txt.allowLocation,
         _request,
       ),
       LocationAccess.whileUsing => (
-        'One more thing',
-        'Choose "Allow all the time" so your friends can still see you when the '
-            'app is closed. Without it, your dot only moves while the app is open.',
-        'Allow all the time',
+        Txt.oneMoreThing,
+        Txt.chooseAllowAllTheTime,
+        Txt.allowAllTheTime,
         _request,
       ),
       LocationAccess.always => (
-        'You\'re all set',
-        'Your location will be shared in the background. You can pause sharing '
-            'any time from Settings.',
+        Txt.youReAllSet,
+        Txt.yourLocationWillBeShared,
         null,
         null,
       ),
       LocationAccess.denied => (
-        'Location is blocked',
-        'Location access was turned off for this app. Open Settings and allow '
-            'location "All the time".',
-        'Open Settings',
+        Txt.locationIsBlocked,
+        Txt.locationAccessWasTurnedOff,
+        Txt.openSettings,
         () => loc.openSettings(),
       ),
       LocationAccess.servicesOff => (
-        'Location is off',
-        'Location services are turned off on this phone.',
-        'Turn on location',
+        Txt.locationIsOff,
+        Txt.locationServicesAreTurnedOff,
+        Txt.turnOnLocation,
         () => loc.openLocationSettings(),
       ),
     };
@@ -806,25 +684,25 @@ class _LocationPageState extends State<_LocationPage>
                         color: Colors.white,
                       ),
                     )
-                  : const Text('Start'),
+                  : const Text(Txt.start),
             )
           : FilledButton(onPressed: onAction, child: Text(action)),
       secondary: done || action == null
           ? null
           : TextButton(
               onPressed: widget.finishing ? null : widget.onFinish,
-              child: const Text('Not now'),
+              child: const Text(Txt.notNow),
             ),
       children: [
         _PermissionStep(
           n: 1,
-          text: 'Allow location while using the app',
+          text: Txt.allowLocationWhileUsingThe,
           done: a == LocationAccess.whileUsing || a == LocationAccess.always,
         ),
         const SizedBox(height: 10),
         _PermissionStep(
           n: 2,
-          text: 'Allow all the time, for background updates',
+          text: Txt.allowAllTheTimeFor,
           done: a == LocationAccess.always,
         ),
       ],

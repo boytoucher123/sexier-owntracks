@@ -143,8 +143,7 @@ void main() {
   });
 
   group('names', () {
-    test('Fred Durk -> device Fred, initials FD', () {
-      expect(deviceNameFromDisplayName('Fred Durk'), 'Fred');
+    test('Fred Durk -> initials FD', () {
       expect(trackerIdFromDisplayName('Fred Durk'), 'FD');
     });
 
@@ -152,13 +151,24 @@ void main() {
       expect(trackerIdFromDisplayName('fred'), 'FR');
       expect(trackerIdFromDisplayName('  Mary  Jane  Smith '), 'MS');
       expect(trackerIdFromDisplayName(''), '');
-      expect(deviceNameFromDisplayName("Zoë O'Neil"), 'Zo');
-      expect(sanitizeTopicSegment('a/b+c#d e'), 'abcde');
     });
 
-    test('own topic uses shared login and device name', () {
-      const s = AppSettings(username: 'family', deviceName: 'Fred');
-      expect(s.ownTopic, 'owntracks/family/Fred');
+    test('everyone publishes as owntracks/<their username>/phone', () {
+      const s = AppSettings(
+        username: 'maya-chen',
+        password: 'p',
+        accountServer: 'flock.example.net:8443',
+      );
+      expect(s.ownTopic, 'owntracks/maya-chen/phone');
+      expect(s.hasAccount, isTrue);
+    });
+
+    test('a login without a server is not an account', () {
+      expect(
+        const AppSettings(username: 'someone', password: 'p').hasAccount,
+        isFalse,
+      );
+      expect(const AppSettings().hasAccount, isFalse);
     });
   });
 
@@ -182,6 +192,15 @@ void main() {
       expect(back.password, 'secret');
       expect(back.trackingMode, TrackingMode.precise);
       expect(back.mapProvider, MapProvider.google);
+    });
+
+    test('nothing about a server is built in', () {
+      const s = AppSettings();
+      expect(
+        (s.host, s.recorderUrl, s.caPem, s.accountServer),
+        ('', '', '', ''),
+      );
+      expect(s.hasRecorder, isFalse);
     });
   });
 

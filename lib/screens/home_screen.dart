@@ -1,13 +1,14 @@
-// ignore_for_file: deprecated_member_use
 import 'dart:async';
+// ignore_for_file: deprecated_member_use
 import 'dart:io';
 
 import 'package:flutter/material.dart';
-import 'package:latlong2/latlong.dart';
 import 'package:provider/provider.dart';
+import 'package:intl/intl.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../models/person.dart';
+import '../services/account_service.dart';
 import '../services/mqtt_service.dart';
 import '../services/platform_services.dart';
 import '../state/app_state.dart';
@@ -16,7 +17,10 @@ import '../util/format.dart';
 import '../util/timeline.dart';
 import '../widgets/avatar.dart';
 import '../widgets/family_map.dart';
+import 'groups_screen.dart';
+import 'history_screen.dart';
 import 'settings_screen.dart';
+import '../strings.dart';
 
 class HomeScreen extends StatefulWidget {
   const HomeScreen({super.key});
@@ -32,15 +36,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   String? _selected;
   bool _didInitialFit = false;
-
-  // History for the selected person.
-  int _dayOffset = 0; // 0 = today, 1 = yesterday ...
-  bool _showHistory = false;
-  bool _historyLoading = false;
-  String? _historyError;
-  List<LocationFix> _history = const [];
-  List<TimelineEntry> _timeline = const [];
-  int _historyRequest = 0;
 
   // Sheet stops. The lowest one is measured in pixels so it always shows
   // exactly the header plus one person, sitting clear of the gesture bar.
@@ -67,7 +62,31 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) context.read<AppState>().onResume();
+    final app = context.read<AppState>();
+    if (state == AppLifecycleState.resumed) app.onResume();
+    if (state == AppLifecycleState.paused) app.onPause();
+  }
+
+  StreamSubscription<PlaceEvent>? _placeSub;
+  late final ValueNotifier<Place?> _placeToShow;
+
+  /// A place tapped in the Groups list: show it on the map.
+  void _showPlace() {
+    final p = _placeToShow.value;
+    if (p == null) return;
+    _placeToShow.value = null;
+    _clearSelection();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _map.showPlace(p);
+      if (_sheet.isAttached && _sheet.size > _kSheetHalf) {
+        _sheet.animateTo(
+          _kSheetHalf,
+          duration: const Duration(milliseconds: 250),
+          curve: Curves.easeOut,
+        );
+      }
+    });
   }
 
   @override
@@ -79,6 +98,23 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
         BackgroundAccess.askOnce();
       }
     });
+    _placeToShow = context.read<AppState>().placeToShow
+      ..addListener(_showPlace);
+    // "Jack arrived at School"
+    _placeSub = context.read<AppState>().placeEvents.listen((e) {
+      if (!mounted) return;
+      final app = context.read<AppState>();
+      final who = app.isMe(e.person) ? Txt.youCap : e.person.name;
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            e.arrived
+                ? Txt.arrivedAt(who, e.place.name)
+                : Txt.leftPlace(who, e.place.name),
+          ),
+        ),
+      );
+    });
     _sheet.addListener(() {
       if (!_sheet.isAttached) return;
       final s = _sheet.size;
@@ -86,9 +122,22 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     });
   }
 
+  String? _shownInvite;
+
+  /// An invite link opened the app: show Groups, where it's filled in.
+  void _openInvite(String? link) {
+    if (link == null || link == _shownInvite) return;
+    _shownInvite = link;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _openGroups(context);
+    });
+  }
+
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _placeSub?.cancel();
+    _placeToShow.removeListener(_showPlace);
     _sheet.dispose();
     super.dispose();
   }
@@ -96,11 +145,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
   void _select(Person p, {bool moveMap = true}) {
     setState(() {
       _selected = p.topic;
-      _showHistory = false;
-      _history = const [];
-      _timeline = const [];
-      _historyError = null;
-      _dayOffset = 0;
     });
     if (moveMap && p.last != null) _map.focus(p.last!.latLng);
     if (_sheet.isAttached && _sheet.size < _kSheetHalf - 0.01) {
@@ -116,9 +160,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     if (_selected == null) return;
     setState(() {
       _selected = null;
-      _showHistory = false;
-      _history = const [];
-      _timeline = const [];
     });
   }
 
@@ -129,53 +170,10 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
     ]);
   }
 
-  Future<void> _loadHistory(Person p, int dayOffset) async {
-    final req = ++_historyRequest;
-    setState(() {
-      _showHistory = true;
-      _dayOffset = dayOffset;
-      _historyLoading = true;
-      _historyError = null;
-    });
-    final now = DateTime.now();
-    final dayStart = DateTime(
-      now.year,
-      now.month,
-      now.day,
-    ).subtract(Duration(days: dayOffset));
-    final dayEnd = dayOffset == 0 ? now : dayStart.add(const Duration(days: 1));
-    try {
-      final fixes = await context.read<AppState>().history(p, dayStart, dayEnd);
-      if (!mounted || req != _historyRequest) return;
-      setState(() {
-        _history = fixes;
-        _timeline = buildTimeline(fixes).reversed.toList();
-        _historyLoading = false;
-      });
-      if (fixes.isNotEmpty) _map.fit(fixes.map((f) => f.latLng).toList());
-      if (_sheet.isAttached && _sheet.size < _kSheetHalf - 0.01) {
-        unawaited(
-          _sheet.animateTo(
-            _kSheetHalf,
-            duration: const Duration(milliseconds: 250),
-            curve: Curves.easeOut,
-          ),
-        );
-      }
-    } on Object catch (e) {
-      if (!mounted || req != _historyRequest) return;
-      setState(() {
-        _historyLoading = false;
-        _historyError = e.toString();
-        _history = const [];
-        _timeline = const [];
-      });
-    }
-  }
-
   @override
   Widget build(BuildContext context) {
     final app = context.watch<AppState>();
+    _openInvite(app.pendingInvite);
     final people = app.people;
     final selected = _selected == null ? null : app.personByTopic(_selected!);
     final media = MediaQuery.of(context);
@@ -189,13 +187,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
       WidgetsBinding.instance.addPostFrameCallback((_) => _fitEveryone(people));
     }
 
-    final trail = _showHistory && selected != null
-        ? _history.map((f) => f.latLng).toList()
-        : const <LatLng>[];
-    final stops = _showHistory
-        ? _timeline.whereType<Stay>().map((s) => s.center).toList()
-        : const <LatLng>[];
-
     return Scaffold(
       body: Stack(
         children: [
@@ -205,12 +196,8 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
               style: app.settings.mapStyle,
               controller: _map,
               people: people,
+              places: app.places,
               selectedTopic: _selected,
-              trail: trail,
-              trailStops: stops,
-              trailColor: selected == null
-                  ? null
-                  : FlockColors.forKey(selected.topic),
               onPersonTap: (p) => _select(p, moveMap: false),
               onMapTap: _clearSelection,
               bottomInset: sheetPx,
@@ -228,11 +215,14 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                 _StatusChip(
                   status: app.mqtt.status.value,
                   error: app.mqtt.lastError.value,
+                  groups: app.account?.groups ?? const [],
+                  active: app.activeGroup,
+                  onPick: app.setActiveGroup,
                 ),
                 const Spacer(),
                 _RoundButton(
                   icon: Icons.settings_rounded,
-                  tooltip: 'Settings',
+                  tooltip: Txt.settings2,
                   onTap: () => Navigator.of(context).push(
                     MaterialPageRoute(builder: (_) => const SettingsScreen()),
                   ),
@@ -254,7 +244,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                   children: [
                     _RoundButton(
                       icon: Icons.groups_rounded,
-                      tooltip: 'Show everyone',
+                      tooltip: Txt.showEveryone,
                       onTap: () {
                         _clearSelection();
                         _fitEveryone(people);
@@ -263,7 +253,7 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                     const SizedBox(height: 10),
                     _RoundButton(
                       icon: Icons.my_location_rounded,
-                      tooltip: 'Me',
+                      tooltip: Txt.me,
                       onTap: () {
                         final me = people.where(app.isMe).firstOrNull;
                         if (me != null && me.hasLocation) {
@@ -300,13 +290,6 @@ class _HomeScreenState extends State<HomeScreen> with WidgetsBindingObserver {
                         person: selected,
                         app: app,
                         onBack: _clearSelection,
-                        showHistory: _showHistory,
-                        dayOffset: _dayOffset,
-                        historyLoading: _historyLoading,
-                        historyError: _historyError,
-                        timeline: _timeline,
-                        onDay: (d) => _loadHistory(selected, d),
-                        onFocus: (p) => _map.focus(p, zoom: 16),
                       ),
               );
             },
@@ -386,18 +369,81 @@ class _RoundButton extends StatelessWidget {
 }
 
 class _StatusChip extends StatelessWidget {
-  const _StatusChip({required this.status, this.error});
+  const _StatusChip({
+    required this.status,
+    this.error,
+    this.groups = const [],
+    this.active,
+    this.onPick,
+  });
   final ConnectionStatus status;
   final String? error;
+
+  /// With more than one group, tapping the chip switches which one you see.
+  final List<Group> groups;
+  final Group? active;
+  final ValueChanged<Group>? onPick;
+
+  bool get _switchable => groups.length > 1 && onPick != null;
+
+  void _showError(BuildContext context) =>
+      ScaffoldMessenger.of(context)
+          .showSnackBar(SnackBar(content: Text(error!)));
+
+  Future<void> _openMenu(BuildContext context) async {
+    final box = context.findRenderObject()! as RenderBox;
+    final overlay =
+        Overlay.of(context).context.findRenderObject()! as RenderBox;
+    final at = box.localToGlobal(
+      Offset(0, box.size.height + 6),
+      ancestor: overlay,
+    );
+    final picked = await showMenu<Object>(
+      context: context,
+      position: RelativeRect.fromLTRB(
+        at.dx,
+        at.dy,
+        overlay.size.width - at.dx,
+        0,
+      ),
+      items: [
+        PopupMenuItem<Object>(
+          enabled: false,
+          height: 32,
+          child: Text(Txt.showGroup),
+        ),
+        for (final g in groups)
+          PopupMenuItem<Object>(
+            value: g,
+            child: Row(
+              children: [
+                Expanded(child: Text(g.name)),
+                if (g.id == active?.id) const Icon(Icons.check_rounded),
+              ],
+            ),
+          ),
+        if (error != null)
+          PopupMenuItem<Object>(
+            value: 'error',
+            child: Text(
+              error!,
+              style: const TextStyle(color: FlockColors.danger),
+            ),
+          ),
+      ],
+    );
+    if (!context.mounted) return;
+    if (picked is Group) onPick!(picked);
+  }
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
     final (color, label) = switch (status) {
-      ConnectionStatus.connected => (FlockColors.online, 'Live'),
-      ConnectionStatus.connecting => (FlockColors.warning, 'Connecting…'),
-      ConnectionStatus.disconnected => (Colors.grey, 'Offline'),
-      ConnectionStatus.error => (FlockColors.danger, 'Can\'t connect'),
+      ConnectionStatus.connected => (FlockColors.online, Txt.live),
+      ConnectionStatus.connecting => (FlockColors.warning, Txt.connecting),
+      ConnectionStatus.disconnected => (Colors.grey, Txt.offline),
+      ConnectionStatus.error => (FlockColors.danger, Txt.canTConnect),
     };
     return Material(
       color: cs.surface,
@@ -406,11 +452,11 @@ class _StatusChip extends StatelessWidget {
       borderRadius: BorderRadius.circular(24),
       child: InkWell(
         borderRadius: BorderRadius.circular(24),
-        onTap: error == null
+        onTap: _switchable
+            ? () => _openMenu(context)
+            : error == null
             ? null
-            : () =>
-                  ScaffoldMessenger.of(context)
-                      .showSnackBar(SnackBar(content: Text(error!))),
+            : () => _showError(context),
         child: Padding(
           padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
           child: Row(
@@ -421,7 +467,16 @@ class _StatusChip extends StatelessWidget {
                 active: status == ConnectionStatus.connected,
               ),
               const SizedBox(width: 8),
-              Text(label, style: const TextStyle(fontWeight: FontWeight.w700)),
+              Text(
+                _switchable && active != null
+                    ? Txt.liveIn(label, active!.name)
+                    : label,
+                style: const TextStyle(fontWeight: FontWeight.w700),
+              ),
+              if (_switchable) ...[
+                const SizedBox(width: 2),
+                const Icon(Icons.arrow_drop_down_rounded, size: 22),
+              ],
             ],
           ),
         ),
@@ -507,6 +562,8 @@ class _PeopleList extends StatelessWidget {
   Widget build(BuildContext context) {
     final t = Theme.of(context).textTheme;
     final me = people.where(app.isMe).firstOrNull;
+    final account = app.account;
+    final waiting = account?.waitingRequests ?? 0;
     return ListView(
       controller: scroll,
       padding: EdgeInsets.only(
@@ -518,7 +575,7 @@ class _PeopleList extends StatelessWidget {
           padding: const EdgeInsets.fromLTRB(20, 6, 20, 8),
           child: Row(
             children: [
-              Text('People', style: t.titleLarge),
+              Text(Txt.people, style: t.titleLarge),
               const SizedBox(width: 8),
               if (people.isNotEmpty)
                 Container(
@@ -539,14 +596,49 @@ class _PeopleList extends StatelessWidget {
                     ),
                   ),
                 ),
+              const Spacer(),
+              Badge(
+                isLabelVisible: waiting > 0,
+                label: Text('$waiting'),
+                child: TextButton.icon(
+                  onPressed: () => _openGroups(context),
+                  icon: const Icon(Icons.groups_rounded),
+                  label: const Text(Txt.groups),
+                ),
+              ),
             ],
           ),
         ),
         if (!app.settings.sharingLocation)
           const _Banner(
             icon: Icons.location_off_rounded,
-            text: 'You\'re not sharing your location. Turn it on in Settings.',
+            text: Txt.youReNotSharingYour,
           ),
+        if (app.activeGroup case final g? when g.config == null)
+          _Banner(
+            icon: Icons.dns_rounded,
+            text: g.isLeader
+                ? Txt.addAServerForSo(g.name)
+                : Txt.isnTSetUpYet(g.name, g.leaderName),
+            onTap: () => _openGroups(context),
+          ),
+        if (account != null)
+          for (final g in account.groups)
+            if (g.isLeader && g.requests.isNotEmpty)
+              _Banner(
+                icon: Icons.person_add_alt_1_rounded,
+                text: g.requests.length == 1
+                    ? Txt.wantsToJoin(g.requests.first.name, g.name)
+                    : Txt.peopleWantToJoin2(g.requests.length, g.name),
+                onTap: () => _openGroups(context),
+              ),
+        if (account != null)
+          for (final p in account.pending)
+            _Banner(
+              icon: Icons.hourglass_top_rounded,
+              text: Txt.waitingForToLetYou2(p.leaderName, p.name),
+              onTap: () => _openGroups(context),
+            ),
         for (final p in people)
           _PersonRow(
             person: p,
@@ -555,14 +647,23 @@ class _PeopleList extends StatelessWidget {
             me: me,
           ),
         if (people.isEmpty || (people.length == 1 && me != null))
-          const _EmptyPeople(),
+          _EmptyPeople(
+            inGroup: account == null || account.groups.isNotEmpty,
+            onGroups: () => _openGroups(context),
+          ),
       ],
     );
   }
 }
 
+void _openGroups(BuildContext context) =>
+    Navigator.of(context)
+        .push(MaterialPageRoute(builder: (_) => const GroupsScreen()));
+
 class _EmptyPeople extends StatelessWidget {
-  const _EmptyPeople();
+  const _EmptyPeople({required this.inGroup, required this.onGroups});
+  final bool inGroup;
+  final VoidCallback onGroups;
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
@@ -570,19 +671,23 @@ class _EmptyPeople extends StatelessWidget {
       padding: const EdgeInsets.fromLTRB(20, 8, 20, 16),
       child: Card(
         color: cs.primary.withOpacity(0.08),
-        child: Padding(
-          padding: const EdgeInsets.all(16),
-          child: Row(
-            children: [
-              Icon(Icons.person_add_alt_1_rounded, color: cs.primary),
-              const SizedBox(width: 12),
-              const Expanded(
-                child: Text(
-                  'Waiting for others. Ask your friends to install the app and sign in '
-                  'with the same login, using their own name.',
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onGroups,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Row(
+              children: [
+                Icon(Icons.person_add_alt_1_rounded, color: cs.primary),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Text(
+                    inGroup ? Txt.noOneElseHereYet : Txt.youReNotInA2,
+                  ),
                 ),
-              ),
-            ],
+                Icon(Icons.chevron_right_rounded, color: cs.primary),
+              ],
+            ),
           ),
         ),
       ),
@@ -591,23 +696,29 @@ class _EmptyPeople extends StatelessWidget {
 }
 
 class _Banner extends StatelessWidget {
-  const _Banner({required this.icon, required this.text});
+  const _Banner({required this.icon, required this.text, this.onTap});
   final IconData icon;
   final String text;
+  final VoidCallback? onTap;
   @override
   Widget build(BuildContext context) {
     return Padding(
       padding: const EdgeInsets.fromLTRB(20, 0, 20, 8),
       child: Card(
         color: FlockColors.warning.withOpacity(0.15),
-        child: Padding(
-          padding: const EdgeInsets.all(14),
-          child: Row(
-            children: [
-              Icon(icon, color: FlockColors.warning),
-              const SizedBox(width: 12),
-              Expanded(child: Text(text)),
-            ],
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: onTap,
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              children: [
+                Icon(icon, color: FlockColors.warning),
+                const SizedBox(width: 12),
+                Expanded(child: Text(text)),
+                if (onTap != null) const Icon(Icons.chevron_right_rounded),
+              ],
+            ),
           ),
         ),
       ),
@@ -664,7 +775,7 @@ class _PersonRow extends StatelessWidget {
                       if (isMe) ...[
                         const SizedBox(width: 6),
                         Text(
-                          '(you)',
+                          Txt.youSuffix,
                           style: t.bodyMedium?.copyWith(
                             color: cs.onSurfaceVariant,
                           ),
@@ -675,7 +786,7 @@ class _PersonRow extends StatelessWidget {
                   const SizedBox(height: 2),
                   if (fix == null)
                     Text(
-                      'No location yet',
+                      Txt.noLocationYet,
                       style: t.bodyMedium?.copyWith(color: cs.onSurfaceVariant),
                     )
                   else
@@ -702,6 +813,7 @@ class _PersonRow extends StatelessWidget {
   }
 }
 
+/// One of the group's places if they're in one, else the street address.
 class _AddressText extends StatelessWidget {
   const _AddressText({required this.fix, this.style, this.maxLines = 1});
   final LocationFix fix;
@@ -710,6 +822,15 @@ class _AddressText extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final place = context.read<AppState>().placeFor(fix.latLng);
+    if (place != null) {
+      return Text(
+        Txt.atPlace(place.name),
+        style: style?.copyWith(fontWeight: FontWeight.w600),
+        maxLines: maxLines,
+        overflow: TextOverflow.ellipsis,
+      );
+    }
     final cached = AddressLookup.cached(fix.lat, fix.lon);
     return FutureBuilder<String?>(
       initialData: cached,
@@ -726,6 +847,57 @@ class _AddressText extends StatelessWidget {
         );
       },
     );
+  }
+}
+
+/// "At Mona Vale Beach since 1:30 pm" once they've settled somewhere;
+/// otherwise just where they are.
+class _StayText extends StatelessWidget {
+  const _StayText({required this.person, required this.app, this.style});
+  final Person person;
+  final AppState app;
+  final TextStyle? style;
+
+  @override
+  Widget build(BuildContext context) {
+    final fix = person.last!;
+    return FutureBuilder<Stay?>(
+      future: app.currentStay(person),
+      builder: (context, snap) {
+        final stay = snap.data;
+        if (stay == null) {
+          return _AddressText(fix: fix, style: style, maxLines: 2);
+        }
+        final since = _sinceLabel(stay.start);
+        final place = app.placeFor(fix.latLng) ?? app.placeFor(stay.center);
+        Widget say(String where) => Text(
+          Txt.atPlaceSince(where, since),
+          style: style,
+          maxLines: 2,
+          overflow: TextOverflow.ellipsis,
+        );
+        if (place != null) return say(place.name);
+        final cached = AddressLookup.cached(fix.lat, fix.lon);
+        if (cached != null) return say(cached);
+        return FutureBuilder<String?>(
+          future: AddressLookup.lookup(fix.lat, fix.lon),
+          builder: (context, a) => a.data == null
+              ? _AddressText(fix: fix, style: style, maxLines: 2)
+              : say(a.data!),
+        );
+      },
+    );
+  }
+
+  /// "3:12 pm" today, "yesterday 9:40 pm", or "Tue 8:00 am".
+  static String _sinceLabel(DateTime t) {
+    final now = DateTime.now();
+    final day = DateTime(t.year, t.month, t.day);
+    final today = DateTime(now.year, now.month, now.day);
+    final time = DateFormat.jm().format(t);
+    if (day == today) return time;
+    if (today.difference(day).inDays == 1) return Txt.yesterdayAt(time);
+    return '${DateFormat.E().format(t)} $time';
   }
 }
 
@@ -776,26 +948,12 @@ class _PersonDetail extends StatelessWidget {
     required this.person,
     required this.app,
     required this.onBack,
-    required this.showHistory,
-    required this.dayOffset,
-    required this.historyLoading,
-    required this.historyError,
-    required this.timeline,
-    required this.onDay,
-    required this.onFocus,
   });
 
   final ScrollController scroll;
   final Person person;
   final AppState app;
   final VoidCallback onBack;
-  final bool showHistory;
-  final int dayOffset;
-  final bool historyLoading;
-  final String? historyError;
-  final List<TimelineEntry> timeline;
-  final ValueChanged<int> onDay;
-  final ValueChanged<LatLng> onFocus;
 
   @override
   Widget build(BuildContext context) {
@@ -819,7 +977,7 @@ class _PersonDetail extends StatelessWidget {
               IconButton(
                 onPressed: onBack,
                 icon: const Icon(Icons.arrow_back_rounded),
-                tooltip: 'Back to everyone',
+                tooltip: Txt.backToEveryone,
               ),
               Avatar.person(person, size: 56, enlargeable: true),
               const SizedBox(width: 14),
@@ -828,7 +986,7 @@ class _PersonDetail extends StatelessWidget {
                   crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
                     Text(
-                      isMe ? '${person.name} (you)' : person.name,
+                      isMe ? Txt.nameYou(person.name) : person.name,
                       style: t.titleLarge,
                       overflow: TextOverflow.ellipsis,
                     ),
@@ -861,10 +1019,10 @@ class _PersonDetail extends StatelessWidget {
                     Icon(Icons.place_rounded, color: color),
                     const SizedBox(width: 10),
                     Expanded(
-                      child: _AddressText(
-                        fix: fix,
+                      child: _StayText(
+                        person: person,
+                        app: app,
                         style: t.bodyLarge,
-                        maxLines: 2,
                       ),
                     ),
                     if ((fix.velocityKmh ?? 0) >= 8)
@@ -875,7 +1033,7 @@ class _PersonDetail extends StatelessWidget {
                             Icons.directions_car_rounded,
                             size: 16,
                           ),
-                          label: Text('${fix.velocityKmh!.round()} km/h'),
+                          label: Text(Txt.kmH(fix.velocityKmh!.round())),
                           visualDensity: VisualDensity.compact,
                         ),
                       ),
@@ -890,7 +1048,7 @@ class _PersonDetail extends StatelessWidget {
             children: [
               _ActionButton(
                 icon: Icons.refresh_rounded,
-                label: isMe ? 'Update' : 'Refresh',
+                label: isMe ? Txt.update : Txt.refresh,
                 onTap: () {
                   final ok = app.requestUpdate(person);
                   ScaffoldMessenger.of(context).showSnackBar(
@@ -898,9 +1056,9 @@ class _PersonDetail extends StatelessWidget {
                       content: Text(
                         ok
                             ? (isMe
-                                  ? 'Sending your location…'
-                                  : 'Asked ${person.name}\'s phone for an update.')
-                            : 'You\'re offline right now.',
+                                  ? Txt.sendingYourLocation
+                                  : Txt.askedSPhoneForAn(person.name))
+                            : Txt.youReOfflineRightNow,
                       ),
                     ),
                   );
@@ -909,7 +1067,7 @@ class _PersonDetail extends StatelessWidget {
               const SizedBox(width: 10),
               _ActionButton(
                 icon: Icons.directions_rounded,
-                label: 'Directions',
+                label: Txt.directions,
                 onTap: fix == null
                     ? null
                     : () => launchUrl(
@@ -920,51 +1078,16 @@ class _PersonDetail extends StatelessWidget {
               const SizedBox(width: 10),
               _ActionButton(
                 icon: Icons.history_rounded,
-                label: 'History',
-                selected: showHistory,
-                onTap: () => onDay(0),
+                label: Txt.history,
+                onTap: () => Navigator.of(context).push(
+                  MaterialPageRoute(
+                    builder: (_) => HistoryScreen(person: person),
+                  ),
+                ),
               ),
             ],
           ),
         ),
-        if (showHistory) ...[
-          const SizedBox(height: 8),
-          _DayPicker(selected: dayOffset, onDay: onDay),
-          if (!app.settings.hasRecorder)
-            const _HistoryMessage(
-              icon: Icons.history_toggle_off_rounded,
-              text:
-                  'History needs your OwnTracks Recorder address. Add it in '
-                  'Settings → Location history.',
-            )
-          else if (historyLoading)
-            const Padding(
-              padding: EdgeInsets.all(32),
-              child: Center(child: CircularProgressIndicator()),
-            )
-          else if (historyError != null)
-            _HistoryMessage(icon: Icons.cloud_off_rounded, text: historyError!)
-          else if (timeline.isEmpty)
-            const _HistoryMessage(
-              icon: Icons.nightlight_round,
-              text: 'No movement recorded for this day.',
-            )
-          else
-            for (var i = 0; i < timeline.length; i++)
-              _TimelineTile(
-                entry: timeline[i],
-                color: color,
-                isFirst: i == 0,
-                isLast: i == timeline.length - 1,
-                onTap: () {
-                  final e = timeline[i];
-                  onFocus(switch (e) {
-                    Stay s => s.center,
-                    Trip tr => tr.path[tr.path.length ~/ 2],
-                  });
-                },
-              ),
-        ],
       ],
     );
   }
@@ -975,19 +1098,17 @@ class _ActionButton extends StatelessWidget {
     required this.icon,
     required this.label,
     required this.onTap,
-    this.selected = false,
   });
 
   final IconData icon;
   final String label;
   final VoidCallback? onTap;
-  final bool selected;
 
   @override
   Widget build(BuildContext context) {
     final cs = Theme.of(context).colorScheme;
-    final bg = selected ? cs.primary : cs.primary.withOpacity(0.10);
-    final fg = selected ? cs.onPrimary : cs.primary;
+    final bg = cs.primary.withOpacity(0.10);
+    final fg = cs.primary;
     return Expanded(
       child: Material(
         color: onTap == null ? cs.onSurface.withOpacity(0.05) : bg,
@@ -1014,172 +1135,6 @@ class _ActionButton extends StatelessWidget {
               ],
             ),
           ),
-        ),
-      ),
-    );
-  }
-}
-
-class _DayPicker extends StatelessWidget {
-  const _DayPicker({required this.selected, required this.onDay});
-  final int selected;
-  final ValueChanged<int> onDay;
-
-  @override
-  Widget build(BuildContext context) {
-    final now = DateTime.now();
-    return SizedBox(
-      height: 48,
-      child: ListView.separated(
-        scrollDirection: Axis.horizontal,
-        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 4),
-        itemCount: 7,
-        separatorBuilder: (_, _) => const SizedBox(width: 8),
-        itemBuilder: (context, i) => ChoiceChip(
-          label: Text(dayLabel(now.subtract(Duration(days: i)))),
-          selected: selected == i,
-          onSelected: (_) => onDay(i),
-          showCheckmark: false,
-        ),
-      ),
-    );
-  }
-}
-
-class _HistoryMessage extends StatelessWidget {
-  const _HistoryMessage({required this.icon, required this.text});
-  final IconData icon;
-  final String text;
-
-  @override
-  Widget build(BuildContext context) {
-    final cs = Theme.of(context).colorScheme;
-    return Padding(
-      padding: const EdgeInsets.fromLTRB(32, 24, 32, 16),
-      child: Column(
-        children: [
-          Icon(icon, size: 36, color: cs.onSurfaceVariant),
-          const SizedBox(height: 8),
-          Text(
-            text,
-            textAlign: TextAlign.center,
-            style: TextStyle(color: cs.onSurfaceVariant),
-          ),
-        ],
-      ),
-    );
-  }
-}
-
-class _TimelineTile extends StatelessWidget {
-  const _TimelineTile({
-    required this.entry,
-    required this.color,
-    required this.isFirst,
-    required this.isLast,
-    required this.onTap,
-  });
-
-  final TimelineEntry entry;
-  final Color color;
-  final bool isFirst;
-  final bool isLast;
-  final VoidCallback onTap;
-
-  @override
-  Widget build(BuildContext context) {
-    final t = Theme.of(context).textTheme;
-    final cs = Theme.of(context).colorScheme;
-    final e = entry;
-    final isStay = e is Stay;
-    final times =
-        '${TimeOfDay.fromDateTime(e.start).format(context)} – ${TimeOfDay.fromDateTime(e.end).format(context)}';
-
-    return InkWell(
-      onTap: onTap,
-      child: IntrinsicHeight(
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            const SizedBox(width: 28),
-            SizedBox(
-              width: 24,
-              child: Column(
-                children: [
-                  Expanded(
-                    child: Container(
-                      width: 3,
-                      color: isFirst
-                          ? Colors.transparent
-                          : color.withOpacity(0.35),
-                    ),
-                  ),
-                  Container(
-                    width: isStay ? 16 : 10,
-                    height: isStay ? 16 : 10,
-                    decoration: BoxDecoration(
-                      shape: BoxShape.circle,
-                      color: isStay ? Colors.white : color,
-                      border: Border.all(color: color, width: isStay ? 4 : 0),
-                    ),
-                  ),
-                  Expanded(
-                    child: Container(
-                      width: 3,
-                      color: isLast
-                          ? Colors.transparent
-                          : color.withOpacity(0.35),
-                    ),
-                  ),
-                ],
-              ),
-            ),
-            const SizedBox(width: 12),
-            Expanded(
-              child: Padding(
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    if (e is Stay)
-                      FutureBuilder<String?>(
-                        future: AddressLookup.lookup(
-                          e.center.latitude,
-                          e.center.longitude,
-                        ),
-                        initialData: AddressLookup.cached(
-                          e.center.latitude,
-                          e.center.longitude,
-                        ),
-                        builder: (_, s) => Text(
-                          s.data ?? 'A place',
-                          style: t.titleMedium,
-                          maxLines: 2,
-                          overflow: TextOverflow.ellipsis,
-                        ),
-                      )
-                    else if (e is Trip)
-                      Row(
-                        children: [
-                          Icon(Icons.route_rounded, size: 18, color: color),
-                          const SizedBox(width: 6),
-                          Text(
-                            'Travelled ${formatDistance(e.distanceMeters)}',
-                            style: t.titleSmall,
-                          ),
-                        ],
-                      ),
-                    const SizedBox(height: 2),
-                    Text(
-                      '$times · ${formatDuration(e.duration)}',
-                      style: t.bodySmall?.copyWith(color: cs.onSurfaceVariant),
-                    ),
-                  ],
-                ),
-              ),
-            ),
-            const SizedBox(width: 20),
-          ],
         ),
       ),
     );

@@ -14,6 +14,7 @@ import 'package:flock/main.dart';
 import 'package:flock/models/person.dart';
 import 'package:flock/models/settings.dart';
 import 'package:flock/screens/photo_crop_screen.dart';
+import 'package:flock/services/account_service.dart';
 import 'package:flock/services/location_service.dart';
 import 'package:flock/services/mqtt_service.dart';
 import 'package:flock/services/owntracks_protocol.dart';
@@ -22,6 +23,7 @@ import 'package:flock/services/recorder_service.dart';
 import 'package:flock/services/settings_store.dart';
 import 'package:flock/state/app_state.dart';
 import 'package:flock/widgets/family_map.dart';
+import 'package:flock/widgets/history_joystick.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
@@ -94,8 +96,150 @@ class _Recorder extends RecorderService {
   }) async => fixes;
 }
 
+/// The server's account service, in memory: Fred leads "The Crew", and Zoë
+/// has asked to join.
+class _Accounts extends AccountService {
+  bool hasGroup = true;
+  bool zoeAsking = true;
+
+  /// Asked to join with an invite, not let in yet (the setup screens).
+  bool waiting = false;
+
+  /// The group runs on the server your account is on; the server sends its
+  /// details (the app has none built in).
+  Map<String, Object?>? config = {
+    'standard': true,
+    'tracking_mode': 'balanced',
+    'host': 'tracking.thecrew.net',
+    'port': 8883,
+    'tls': true,
+    'ca': '',
+    'recorder_url': 'https://tracking.thecrew.net',
+    'topic_prefix': 'owntracks',
+  };
+
+  Map<String, dynamic> _me() => {
+    'username': 'fred-durk',
+    'name': 'Fred Durk',
+    'created': 1790000000,
+    'groups': [
+      if (hasGroup)
+        {
+          'id': 1,
+          'name': 'The Crew',
+          'leader': 'fred-durk',
+          'role': 'leader',
+          'code': 'K7Q-2MX',
+          'invite': 'flock://tracking.thecrew.net/join/K7Q-2MX',
+          'config': config,
+          'places': [
+            {
+              'id': 1,
+              'name': 'Home',
+              'lat': _fred.$1,
+              'lon': _fred.$2,
+              'radius': 100,
+              'created_by': 'fred-durk',
+            },
+            {
+              'id': 2,
+              'name': 'Work',
+              'lat': _mary.$1,
+              'lon': _mary.$2,
+              'radius': 150,
+              'created_by': 'maya-chen',
+            },
+          ],
+          'members': [
+            for (final (u, n) in _crewMembers)
+              {'username': u, 'name': n, 'leader': u == 'fred-durk'},
+          ],
+          'requests': [
+            if (zoeAsking)
+              {
+                'username': 'zoe-obrien',
+                'name': "Zoë O'Brien",
+                'created':
+                    DateTime.now()
+                        .subtract(const Duration(hours: 2))
+                        .millisecondsSinceEpoch ~/
+                    1000,
+                'requested': 0,
+              },
+          ],
+        },
+      if (hasGroup)
+        {
+          'id': 2,
+          'name': 'Footy',
+          'leader': 'sam-o',
+          'role': 'member',
+          'config': config,
+          'members': [
+            {'username': 'sam-o', 'name': 'Sam O', 'leader': true},
+            {'username': 'fred-durk', 'name': 'Fred Durk'},
+          ],
+          'requests': const [],
+        },
+    ],
+    'pending': [
+      if (waiting) {'id': 1, 'name': 'The Crew', 'leader_name': 'Maya Chen'},
+    ],
+    'visible': [
+      if (hasGroup)
+        for (final (u, n) in _crewMembers)
+          if (u != 'fred-durk') {'username': u, 'name': n},
+    ],
+  };
+
+  @override
+  Future<String> trustFor(Invite invite) async => '';
+
+  @override
+  Future<NewAccount> signUp(AppSettings at, String name) async {
+    hasGroup = false;
+    return NewAccount(username: 'fred-durk', password: 'x' * 24, name: name);
+  }
+
+  @override
+  Future<Account> join(AppSettings s, String code) async {
+    waiting = true;
+    return Account.fromJson(_me());
+  }
+
+  @override
+  Future<Account> me(AppSettings s) async => Account.fromJson(_me());
+
+  @override
+  Future<Account> createGroup(AppSettings s, String name) async {
+    hasGroup = true;
+    zoeAsking = false;
+    config = null;
+    return Account.fromJson(_me());
+  }
+
+  @override
+  Future<Account> approve(AppSettings s, int group, String user) async {
+    zoeAsking = false;
+    return Account.fromJson(_me());
+  }
+}
+
+const _crewMembers = [
+  ('fred-durk', 'Fred Durk'),
+  ('jack-lee', 'Jack Lee'),
+  ('maya-chen', 'Maya Chen'),
+  ('sophie-nguyen', 'Sophie Nguyen'),
+];
+
 class _State extends AppState {
-  _State({super.store, super.mqtt, super.location, super.recorder});
+  _State({
+    super.store,
+    super.mqtt,
+    super.location,
+    super.recorder,
+    super.accounts,
+  });
   @override
   Future<ConnectionTestResult> testConnection(AppSettings c) async =>
       const ConnectionTestResult.ok();
@@ -215,7 +359,8 @@ void _seedAddresses() {
 
 List<LocationFix> _maryDay() {
   final today = DateTime.now();
-  final start = DateTime(today.year, today.month, today.day, 7, 0);
+  // Ends now, so "today" reads naturally whenever this runs.
+  final start = today.subtract(const Duration(minutes: 420));
   final out = <LocationFix>[];
   void stay(double lat, double lon, int fromMin, int toMin) {
     for (var m = fromMin; m <= toMin; m += 5) {
@@ -250,12 +395,8 @@ List<LocationFix> _maryDay() {
     90,
   );
   stay(-33.8850, 151.1950, 90, 115); // coffee
-  drive(
-    [(-33.8800, 151.2000), (-33.8740, 151.2040), (-33.8700, 151.2060)],
-    115,
-    140,
-  );
-  stay(_mary.$1, _mary.$2, 140, 300); // work
+  // No signal on the way to work: nothing until she's there (a grey gap).
+  stay(_mary.$1, _mary.$2, 200, 416); // work
   return out;
 }
 
@@ -321,6 +462,7 @@ Future<(_State, _Mqtt)> _boot(
     mqtt: mqtt,
     location: _Location(access),
     recorder: _Recorder(_maryDay()),
+    accounts: _Accounts(),
   );
   await t.runAsync(state.init);
   await t.pumpWidget(
@@ -334,36 +476,39 @@ Future<(_State, _Mqtt)> _boot(
 }
 
 const _crew = AppSettings(
-  host: 'tracking.thecrew.net',
-  username: 'crew',
+  username: 'fred-durk',
   password: 'x',
-  deviceName: 'Fred',
   displayName: 'Fred Durk',
   trackerId: 'FD',
-  recorderUrl: 'https://tracking.thecrew.net/owntracks',
+  accountServer: 'tracking.thecrew.net',
   setupComplete: true,
 );
 
 void _populate(_Mqtt m) {
-  const b = 'owntracks/crew';
-  m.inject('$b/Fred', _loc(_fred.$1, _fred.$2, 1, 'FD', batt: 72));
-  m.inject('$b/Maya', _loc(_mary.$1, _mary.$2, 4, 'MC', batt: 54));
+  const b = 'owntracks';
+  m.inject('$b/fred-durk/phone', _loc(_fred.$1, _fred.$2, 1, 'FD', batt: 72));
+  m.inject('$b/maya-chen/phone', _loc(_mary.$1, _mary.$2, 4, 'MC', batt: 54));
   m.inject(
-    '$b/Maya/info',
+    '$b/maya-chen/phone/info',
     OwnTracksProtocol.encodeCard(name: 'Maya Chen', trackerId: 'MC'),
   );
-  m.inject('$b/Jack', _loc(_jack.$1, _jack.$2, 12, 'JL', batt: 23));
+  m.inject('$b/jack-lee/phone', _loc(_jack.$1, _jack.$2, 12, 'JL', batt: 23));
   m.inject(
-    '$b/Jack/info',
+    '$b/jack-lee/phone/info',
     OwnTracksProtocol.encodeCard(name: 'Jack Lee', trackerId: 'JL'),
   );
   m.inject(
-    '$b/Sophie',
+    '$b/sophie-nguyen/phone',
     _loc(_sophie.$1, _sophie.$2, 2, 'SN', batt: 91, charging: true, speed: 11),
   );
   m.inject(
-    '$b/Sophie/info',
+    '$b/sophie-nguyen/phone/info',
     OwnTracksProtocol.encodeCard(name: 'Sophie Nguyen', trackerId: 'SN'),
+  );
+  // Asking to join: the leader sees the card, but she's not on the map.
+  m.inject(
+    '$b/zoe-obrien/phone/info',
+    OwnTracksProtocol.encodeCard(name: "Zoë O'Brien", trackerId: 'ZO'),
   );
 }
 
@@ -380,7 +525,7 @@ void main() {
   });
 
   testWidgets('onboarding', (t) async {
-    await _boot(
+    final (state, _) = await _boot(
       t,
       settings: const AppSettings(),
       access: LocationAccess.notAsked,
@@ -389,28 +534,39 @@ void main() {
 
     await t.tap(find.text('Get started'));
     await _settle(t);
-    await t.enterText(
-      find.widgetWithText(TextField, 'Server address'),
-      'tracking.thecrew.net',
-    );
-    await t.enterText(find.widgetWithText(TextField, 'Username'), 'crew');
-    await t.enterText(
-      find.widgetWithText(TextField, 'Password'),
-      'hunter2hunter2',
-    );
-    await t.tap(find.text('Test connection'));
-    await _shot(t, '02-connect');
-
-    await t.tap(find.text('Continue'));
-    await _settle(t);
     await t.enterText(find.widgetWithText(TextField, 'Your name'), 'Fred Durk');
     FocusManager.instance.primaryFocus?.unfocus();
-    await _shot(t, '03-you');
+    await _shot(t, '02-you');
 
     await t.tap(find.text('Continue'));
     await _settle(t);
-    await t.tap(find.text('Skip for now'));
+    await _settle(
+      t,
+    ); // let the page finish sliding in; it ignores taps until then
+    await t.enterText(
+      find.widgetWithText(TextField, 'Invite'),
+      'Join "The Crew" on Flock. Install Flock, then paste this whole message '
+      'when it asks for an invite:\n\n'
+      'flock://tracking.thecrew.net/join/K7Q-2MX',
+    );
+    FocusManager.instance.primaryFocus?.unfocus();
+    await _shot(t, '03-join');
+
+    await t.tap(find.text('Ask to join'));
+    await _settle(t);
+    await _shot(t, '04-join-waiting');
+
+    await t.tap(find.text('Continue'));
     await _shot(t, '04-location');
+
+    // Finishing keeps the server the invite saved (it used to be wiped,
+    // which left the app offline and signed out on the next start).
+    await t.tap(find.text('Not now'));
+    await _settle(t);
+    expect(state.settings.setupComplete, isTrue);
+    expect(state.settings.hasAccount, isTrue);
+    expect(state.settings.accountServer, 'tracking.thecrew.net');
+    state.onPause(); // stop the account polling the home screen started
   }, skip: skip != null);
 
   testWidgets('home', (t) async {
@@ -423,9 +579,21 @@ void main() {
 
     await t.tap(find.text('History'));
     await _settle(t);
-    await t.drag(find.text('History'), const Offset(0, -250));
     await _shot(t, '07-history');
+
+    // Tap a point on the way to coffee: its time and address show.
+    await t.tap(find.byType(TrailDot).at(2), warnIfMissed: false);
+    await _shot(t, '12-history-point');
+
+    // Hold the joystick to the left: travelling back through the day.
+    final g = await t.startGesture(t.getCenter(find.byType(HistoryJoystick)));
+    await g.moveBy(const Offset(-30, 0));
+    await g.moveBy(const Offset(-50, 0));
+    await t.pump(const Duration(milliseconds: 200));
+    await _shot(t, '13-history-joystick');
+    await g.up();
     expect(state.people.length, 4);
+    expect(state.people.any((p) => p.user == 'zoe-obrien'), isFalse);
   }, skip: skip != null);
 
   testWidgets('sheet lowered', (t) async {
@@ -449,7 +617,13 @@ void main() {
         ..g = 90 + px.y * 120 ~/ 600
         ..b = 200 - px.x * 120 ~/ 900;
     }
-    img.fillCircle(photo, x: 450, y: 260, radius: 150, color: img.ColorRgb8(250, 210, 170));
+    img.fillCircle(
+      photo,
+      x: 450,
+      y: 260,
+      radius: 150,
+      color: img.ColorRgb8(250, 210, 170),
+    );
     final bytes = Uint8List.fromList(img.encodePng(photo));
     final nav = Navigator.of(t.element(find.byType(Scaffold).first));
     unawaited(PhotoCropScreen.open(nav.context, bytes));
@@ -463,11 +637,83 @@ void main() {
     await _shot(t, '08-home-dark');
   }, skip: skip != null);
 
+  testWidgets('groups', (t) async {
+    final (_, mqtt) = await _boot(t, settings: _crew);
+    _populate(mqtt);
+    await _settle(t);
+    await t.tap(find.text('Groups').first);
+    await _shot(t, '14-groups');
+
+    await t.tap(find.text('Settings'));
+    await _shot(t, '15-group-settings');
+
+    await t.scrollUntilVisible(
+      find.text('More options'),
+      200,
+      scrollable: find.byType(Scrollable).last,
+    );
+    await t.tap(find.text('More options'));
+    await _settle(t);
+    await _shot(t, '18-more-options');
+  }, skip: skip != null);
+
+  testWidgets('places', (t) async {
+    final (_, mqtt) = await _boot(t, settings: _crew);
+    _populate(mqtt);
+    await _settle(t);
+    await t.tap(find.text('Groups').first);
+    await _settle(t);
+    await t.scrollUntilVisible(
+      find.text('Add a place').first,
+      300,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await _shot(t, '19-places');
+    // Tapping a place in the list shows it on the map.
+    await t.scrollUntilVisible(
+      find.widgetWithText(ListTile, 'Home'),
+      -200,
+      scrollable: find.byType(Scrollable).first,
+    );
+    await t.drag(find.byType(Scrollable).first, const Offset(0, 300));
+    await _settle(t);
+    await t.tap(find.widgetWithText(ListTile, 'Home'));
+    await _settle(t);
+    await _settle(t);
+    await _shot(t, '21-place-on-map');
+    await t.tap(find.text('Groups').first);
+    await _settle(t);
+    await Scrollable.ensureVisible(
+      find.text('Add a place').first.evaluate().first,
+      alignment: 0.5,
+    );
+    await _settle(t);
+    await t.tap(find.text('Add a place').first);
+    await _settle(t);
+    await t.enterText(
+      find.widgetWithText(TextField, 'Name'),
+      'Mona Vale Beach',
+    );
+    FocusManager.instance.primaryFocus?.unfocus();
+    await _shot(t, '20-add-place');
+  }, skip: skip != null);
+
   testWidgets('settings', (t) async {
     final (_, mqtt) = await _boot(t, settings: _crew);
     _populate(mqtt);
     await _settle(t);
     await t.tap(find.byTooltip('Settings'));
     await _shot(t, '09-settings');
+
+    await t.tap(find.textContaining('Tracking:'));
+    await _shot(t, '17-my-tracking');
+  }, skip: skip != null);
+
+  testWidgets('switch group', (t) async {
+    final (_, mqtt) = await _boot(t, settings: _crew);
+    _populate(mqtt);
+    await _settle(t);
+    await t.tap(find.byIcon(Icons.arrow_drop_down_rounded));
+    await _shot(t, '16-switch-group');
   }, skip: skip != null);
 }
