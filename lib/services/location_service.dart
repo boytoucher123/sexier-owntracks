@@ -41,6 +41,8 @@ class LocationService {
   final _battery = Battery();
   StreamSubscription<Position>? _sub;
   Timer? _heartbeat;
+  Timer? _watchdog;
+  DateTime? _lastStreamAt;
   Position? _last;
 
   /// Where and when we last handed a fix to [onFix], for deciding whether a
@@ -94,8 +96,14 @@ class LocationService {
     if (a != LocationAccess.always && a != LocationAccess.whileUsing) return;
 
     _mode = mode;
-    _sub = Geolocator.getPositionStream(locationSettings: _settingsFor(mode))
-        .listen(_onStream, onError: (Object _) {});
+    _listen();
+
+    // The plugin silently drops the request if its background service
+    // hasn't finished starting, and the system can also stop delivering.
+    // If the stream goes quiet for too long, start it again.
+    _watchdog = Timer.periodic(const Duration(minutes: 1), (_) {
+      if (streamStalled(DateTime.now())) _listen();
+    });
 
     // Even when nobody moves, send a check-in so friends can see the phone
     // is alive and the battery level stays fresh. On Android this timer
@@ -109,9 +117,36 @@ class LocationService {
     unawaited(reportNow('u'));
   }
 
+  void _listen() {
+    _sub?.cancel();
+    _lastStreamAt = DateTime.now();
+    _sub = Geolocator.getPositionStream(locationSettings: _settingsFor(_mode))
+        .listen(_onStream, onError: (Object _) {});
+  }
+
+  /// No fix from the stream for three intervals (at least 2 minutes).
+  /// Android only: there the stream reports even when standing still, while
+  /// on iOS silence just means you haven't moved.
+  bool streamStalled(DateTime now) {
+    if (kIsWeb || !Platform.isAndroid) return false;
+    final at = _lastStreamAt;
+    if (_sub == null || at == null) return false;
+    var limit = _intervalFor(_mode) * 3;
+    if (limit < const Duration(minutes: 2)) limit = const Duration(minutes: 2);
+    return now.difference(at) > limit;
+  }
+
+  /// Call when the app comes back to the front.
+  void checkStream() {
+    if (streamStalled(DateTime.now())) _listen();
+  }
+
   Future<void> stop() async {
+    _watchdog?.cancel();
+    _watchdog = null;
     await _sub?.cancel();
     _sub = null;
+    _lastStreamAt = null;
     _heartbeat?.cancel();
     _heartbeat = null;
   }
@@ -138,6 +173,7 @@ class LocationService {
   /// check-in is due.
   void _onStream(Position pos) {
     final now = DateTime.now();
+    _lastStreamAt = now;
     final prev = _lastSent;
     final moved =
         prev == null ||
@@ -202,21 +238,19 @@ class LocationService {
     TrackingMode.precise => const Duration(minutes: 5),
   };
 
+  static Duration _intervalFor(TrackingMode m) => switch (m) {
+    TrackingMode.batterySaver => const Duration(minutes: 10),
+    TrackingMode.balanced => const Duration(minutes: 2),
+    TrackingMode.precise => const Duration(seconds: 20),
+  };
+
   LocationSettings _settingsFor(TrackingMode m) {
     final distance = minMoveMeters(m);
-    final (accuracy, interval) = switch (m) {
-      TrackingMode.batterySaver => (
-        LocationAccuracy.low,
-        const Duration(minutes: 10),
-      ),
-      TrackingMode.balanced => (
-        LocationAccuracy.medium,
-        const Duration(minutes: 2),
-      ),
-      TrackingMode.precise => (
-        LocationAccuracy.high,
-        const Duration(seconds: 20),
-      ),
+    final interval = _intervalFor(m);
+    final accuracy = switch (m) {
+      TrackingMode.batterySaver => LocationAccuracy.low,
+      TrackingMode.balanced => LocationAccuracy.medium,
+      TrackingMode.precise => LocationAccuracy.high,
     };
 
     if (!kIsWeb && Platform.isAndroid) {

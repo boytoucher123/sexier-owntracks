@@ -269,6 +269,7 @@ class AppState extends ChangeNotifier {
   void onResume() {
     if (!_settings.setupComplete || !_settings.hasAccount) return;
     unawaited(mqtt.probablyStale ? mqtt.reconnectNow() : mqtt.retryNow());
+    location.checkStream();
     _startPolling();
   }
 
